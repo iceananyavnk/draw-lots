@@ -42,7 +42,7 @@ export function listChange(change: (items: WheelItem[]) => WheelItem[]): Change 
     return (meta) => {
         const items = change(meta.items);
         const ids = new Set(items.map((it) => it.id));
-        return { ...meta, items, picked: meta.picked.filter((id) => ids.has(id)), winnerId: null, labelDeg: undefined };
+        return { ...meta, items, picked: meta.picked.filter((id) => ids.has(id)), winnerId: null };
     };
 }
 

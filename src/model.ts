@@ -62,8 +62,6 @@ export type DiscMeta = {
     items: WheelItem[];
     /** Clockwise rotation of the disc, in degrees, in [0, 360). */
     rotationDeg: number;
-    /** Rotation the label flips were rendered for, when it differs from rotationDeg (the image that spins). */
-    labelDeg?: number;
     /** Item id of the last pick while its result is shown, else null. */
     winnerId: string | null;
     /** Ids of items picked while removePicked was on, in pick order. */
@@ -108,7 +106,6 @@ function normalizeMeta(raw: Record<string, unknown>): DiscMeta | null {
         version: typeof raw.version === "number" ? raw.version : 0,
         items,
         rotationDeg: typeof raw.rotationDeg === "number" ? raw.rotationDeg : 0,
-        labelDeg: typeof raw.labelDeg === "number" ? raw.labelDeg : undefined,
         winnerId: winnerId && known.has(winnerId) ? winnerId : null,
         picked: Array.isArray(raw.picked) ? raw.picked.filter((id): id is string => typeof id === "string" && known.has(id)) : [],
         removePicked: typeof raw.removePicked === "boolean" ? raw.removePicked : true,

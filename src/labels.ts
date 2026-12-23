@@ -70,7 +70,7 @@ export function fitLabel(ctx: Ctx, text: string, steps: TextStep[], maxWidth: nu
 
 /**
  * Draws a label with its ink box centered on the current origin, reading along +x.
- * The caller sets the transform (position, radial rotation, flip) and fill style.
+ * The caller sets the transform (position, radial rotation) and fill style.
  */
 export function renderLabel(ctx: Ctx, layout: LabelLayout, align: "center" | "left" = "center"): void {
     ctx.font = layout.font;

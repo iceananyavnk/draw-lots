@@ -14,8 +14,9 @@ const STACK_EPSILON = 1;
  */
 const RETIRE_AFTER_MS = 3000;
 
-/** Replaced discs still under their replacement; see retire. */
-const retiring = new Set<string>();
+/** Replaced discs still under their replacement, by id; see retire. */
+const retiring = new Map<string, Disc>();
+export const isRetiring = (discId: string) => retiring.has(discId);
 
 export function rectOf(el: SubscribedDrawdyElement): Rect | null {
     if (el.x === undefined || el.y === undefined || el.width === undefined || el.height === undefined) return null;
@@ -130,11 +131,23 @@ export async function clearStackAt(wheelId: string, spot: { x: number; y: number
 export function retire(discs: Disc[]): void {
     const fresh = discs.filter((d) => !retiring.has(d.id));
     if (fresh.length === 0) return;
-    fresh.forEach((d) => retiring.add(d.id));
+    fresh.forEach((d) => retiring.set(d.id, d));
     void sleep(RETIRE_AFTER_MS)
-        .then(() => removeElements(fresh))
+        .then(() => removeElements(fresh.filter((d) => retiring.has(d.id))))
         .catch((err) => error("removing replaced discs failed", { err }))
         .finally(() => fresh.forEach((d) => retiring.delete(d.id)));
+}
+
+/**
+ * Removes the replaced discs of a wheel right away, because a drag is pulling the wheel off them.
+ * They are known by id: by the time a drag is reported, the wheel has already moved.
+ */
+export async function dropRetiring(wheelId: string): Promise<void> {
+    const old = [...retiring.values()].filter((d) => d.meta.wheelId === wheelId);
+    if (old.length === 0) return;
+    old.forEach((d) => retiring.delete(d.id));
+    log("removing replaced discs before a drag", { wheelId, ids: old.map((d) => d.id) });
+    await removeElements(old);
 }
 
 export type ElementUpdate = Extract<DriverCommandRequest, { type: "command:scene:update-drawdy-elements" }>["req"]["updates"][number];

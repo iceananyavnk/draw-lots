@@ -15,7 +15,6 @@ import {
     RIM_RADIUS,
     WHEEL_SIZE,
     IMAGE_ITEM_LIMIT,
-    normalizeDeg,
     visibleItems,
     visibleWinnerIndex,
     type DiscMeta,
@@ -112,16 +111,6 @@ export function wedgeColors(count: number): string[] {
     return colors;
 }
 
-/**
- * True when the wedge midpoint, measured clockwise from 12 o'clock at the given disc
- * rotation, lies strictly between 180 and 360 degrees. Radial text there would read
- * upside down, so it is turned 180 degrees about its own center.
- */
-function isLeftHalf(index: number, count: number, rotationDeg: number): boolean {
-    const deg = normalizeDeg(((index + 0.5) * 360) / count + rotationDeg);
-    return deg > 180 && deg < 360;
-}
-
 /** The opaque color of `hex` drawn at `alpha` over white. */
 function mixWithWhite(hex: string, alpha: number): string {
     const n = parseInt(hex.slice(1), 16);
@@ -133,8 +122,6 @@ export type DiscRenderInput = {
     items: WheelItem[];
     /** Clockwise rotation of the wedges. */
     rotationDeg: number;
-    /** Rotation the label flips are chosen for; defaults to rotationDeg. A spinning image uses its final rotation. */
-    labelDeg?: number;
     winnerIndex: number | null;
     /** Seed of the hand-drawn wobble. */
     seed: number;
@@ -151,7 +138,6 @@ export type DiscRenderInput = {
 export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; width: number; height: number }> {
     await loadFonts();
     const { items, rotationDeg, winnerIndex } = input;
-    const labelDeg = input.labelDeg ?? rotationDeg;
     const hasResult = winnerIndex !== null && items[winnerIndex] !== undefined;
     const height = hasResult ? RESULT_HEIGHT : WHEEL_SIZE;
     const canvas = new OffscreenCanvas(Math.round(WHEEL_SIZE * PIXEL_RATIO), Math.round(height * PIXEL_RATIO));
@@ -198,10 +184,11 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
         }
         const layout = fitLabel(ctx, items[i].name, count > DENSE_FROM ? DENSE_STEPS : WEDGE_STEPS, maxWidth, maxThickness);
         ctx.save();
+        // Names always read from the hub outwards. Turning the ones on the left would make them flip
+        // when a spin lands, since the wheel is drawn before anyone knows where it stops.
         // Canvas angles start at 3 o'clock; a single item's label sits on the radius toward 12 o'clock.
         ctx.rotate((count === 1 ? 0 : a0 + seg / 2) - Math.PI / 2);
         ctx.translate(midRadius, 0);
-        if (count > 1 && isLeftHalf(i, count, labelDeg)) ctx.rotate(Math.PI);
         ctx.globalAlpha = dimmed ? DIMMED_ALPHA : 1;
         ctx.fillStyle = WEDGE_TEXT;
         renderLabel(ctx, layout);
@@ -286,7 +273,6 @@ export function renderMeta(meta: DiscMeta): Promise<{ blob: Blob; width: number;
     return renderDisc({
         items: visibleItems(meta),
         rotationDeg: meta.rotationDeg,
-        labelDeg: meta.labelDeg,
         winnerIndex: visibleWinnerIndex(meta),
         seed: meta.seed,
     });

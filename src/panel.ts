@@ -378,7 +378,7 @@ export async function onPanelMessage(raw: unknown): Promise<void> {
             return;
         case "resetWheel":
             // Back to rest at the current rotation, with nothing picked, in one write.
-            edit((meta) => ({ ...meta, picked: [], winnerId: null, labelDeg: undefined }), 0);
+            edit((meta) => ({ ...meta, picked: [], winnerId: null }), 0);
             return;
     }
 }

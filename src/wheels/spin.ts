@@ -124,11 +124,11 @@ async function spin(disc: Disc, board: Board): Promise<void> {
     });
 
     // The schedule in the meta tells other clients that the wheel is spinning, for its sound and notch.
-    const spinMeta: DiscMeta = { ...disc.meta, winnerId: null, labelDeg: undefined, spin: schedule, version: disc.meta.version + 1 };
+    const spinMeta: DiscMeta = { ...disc.meta, winnerId: null, spin: schedule, version: disc.meta.version + 1 };
     let turning: Disc;
     if (waiting) turning = await turnWaiting(waiting, disc, board.discs, spinMeta);
     else if (!upcoming) turning = await turnInPlace(disc, spinMeta);
-    else turning = await turnNewImage(disc, { ...spinMeta, rotationDeg: startDeg, labelDeg: target.finalDeg });
+    else turning = await turnNewImage(disc, { ...spinMeta, rotationDeg: startDeg });
 
     // One push; from here on Drawdy turns the disc on every board and saves where it stops.
     // Not applied when the disc is gone or grouped, the board is view-only, or physics is off.
@@ -174,8 +174,7 @@ async function turnWaiting(waiting: Disc, disc: Disc, discs: Disc[], meta: DiscM
 }
 
 /** Marks the disc on the board as spinning: it already shows what spins, and every board has its image. */
-async function turnInPlace(disc: Disc, spinMeta: DiscMeta): Promise<Disc> {
-    const meta: DiscMeta = { ...spinMeta, labelDeg: disc.meta.labelDeg };
+async function turnInPlace(disc: Disc, meta: DiscMeta): Promise<Disc> {
     metaOfDisc.set(disc.id, meta);
     await updateElements([{ drawdyElementId: disc.id, properties: { meta: { [META_KEY]: meta } } }]);
     return { ...disc, meta };
@@ -183,7 +182,7 @@ async function turnInPlace(disc: Disc, spinMeta: DiscMeta): Promise<Disc> {
 
 /**
  * Draws the disc to spin after the click, for a result without a waiting disc, e.g. a copy of a
- * wheel or a board from an earlier version. Its labels are turned for the final rotation.
+ * wheel or a board from an earlier version.
  */
 async function turnNewImage(disc: Disc, meta: DiscMeta): Promise<Disc> {
     const turning = await addReplacement(disc, meta);
@@ -222,15 +221,17 @@ async function land(stopped: Disc, spinnable: WheelItem[], finalDeg: number, pre
             d.meta.version > stopped.meta.version &&
             sameAngle(d.meta.rotationDeg, finalDeg)
     );
+    // It may have been dragged since it stopped.
+    const at = discs.find((d) => d.id === stopped.id) ?? stopped;
     let result: Disc;
     if (prepared) {
-        const raised = raise(prepared, stopped, layerAbove(stopped, discs), { ...prepared.meta, ready: undefined });
+        const raised = raise(prepared, at, layerAbove(at, discs), { ...prepared.meta, ready: undefined });
         result = raised.disc;
         await updateElements([raised.update]);
         await rekeyHub(stopped.id, result.id, result.rect, lookOf(result.meta));
     } else {
         // Turned by hand, or not turned at all: this result was not foreseen.
-        result = await addReplacement(stopped, resultMeta(stopped.meta, winner.id, finalDeg));
+        result = await addReplacement(at, resultMeta(stopped.meta, winner.id, finalDeg));
     }
     // The turned disc, plus any disc of this wheel an undo restored at this spot during the spin.
     retire([stopped, ...stackOf(result, (await queryBoard()).discs)]);
@@ -244,7 +245,6 @@ function resultMeta(meta: DiscMeta, winnerId: string, finalDeg: number): DiscMet
     return {
         ...meta,
         rotationDeg: finalDeg,
-        labelDeg: undefined,
         spin: undefined,
         winnerId,
         picked: meta.removePicked ? [...meta.picked, winnerId] : meta.picked,

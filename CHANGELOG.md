@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - Everyone on the board now sees the wheel spin, not just the person who clicked.
 - Wheels stay sharp when you enlarge them or zoom in. An existing wheel gets sharper the next time you spin or edit it.
 - A wheel now holds up to 50 items.
+- Dragging a wheel after a spin no longer leaves a second wheel behind.
+- The hub stays with the wheel when you drag it during a spin.
+- Names always read from the centre outwards, so they no longer flip when the wheel stops.
 - Names typed quickly are no longer lost, and the list no longer jumps back while the wheel updates.
 
 ## 0.1.5

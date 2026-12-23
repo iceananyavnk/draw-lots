@@ -84,7 +84,6 @@ type WriteResult = "done" | "busy" | "missing";
 const sameView = (a: DiscMeta, b: DiscMeta) =>
     JSON.stringify(visibleItems(a)) === JSON.stringify(visibleItems(b)) &&
     a.rotationDeg === b.rotationDeg &&
-    a.labelDeg === b.labelDeg &&
     visibleWinnerIndex(a) === visibleWinnerIndex(b);
 
 /**
@@ -119,12 +118,12 @@ export async function writeWheel(wheelId: string, change: (meta: DiscMeta) => Di
         let replacement: Disc;
         if (waiting) {
             // Every board has this image already, e.g. the full wheel after a reset.
-            const raised = raise(waiting, disc, layerAbove(disc, discs), { ...next, rotationDeg: waiting.meta.rotationDeg, labelDeg: waiting.meta.labelDeg, spin: undefined });
+            const raised = raise(waiting, disc, layerAbove(disc, discs), { ...next, rotationDeg: waiting.meta.rotationDeg, spin: undefined });
             replacement = raised.disc;
             await updateElements([raised.update, ...labelCrop(disc)]);
             await rekeyHub(disc.id, replacement.id, replacement.rect, lookOf(replacement.meta));
         } else {
-            replacement = await addReplacement(disc, { ...next, ...(standing ? { rotationDeg: shownDeg(disc), labelDeg: undefined } : {}), spin: undefined });
+            replacement = await addReplacement(disc, { ...next, ...(standing ? { rotationDeg: shownDeg(disc) } : {}), spin: undefined });
             await updateElements(labelCrop(disc));
         }
         retire([disc, ...stackOf(disc, discs)]);
@@ -143,5 +142,5 @@ export async function writeWheel(wheelId: string, change: (meta: DiscMeta) => Di
 
 /** Clears the picked list and any shown result in one write. */
 export function resetPicked(wheelId: string): Promise<WriteResult> {
-    return writeWheel(wheelId, (m) => ({ ...m, picked: [], winnerId: null, labelDeg: undefined }), "reset picked");
+    return writeWheel(wheelId, (m) => ({ ...m, picked: [], winnerId: null }), "reset picked");
 }

@@ -24,9 +24,9 @@ Open Draw Lots, type a name, and the wheel appears on your board. Add a few more
 | Click the speaker icon in the panel | Turns the spin sound on or off. |
 
 Good to know:
-- A wheel holds up to 20 items.
+- A wheel holds up to 50 items.
 - The spin sound plays while the panel is open. Click inside the panel once to allow sound.
-- Everyone on the board sees the result. Only the person who clicks Spin sees the wheel turn.
+- Everyone on the board sees the wheel turn and the result.
 - Each spin adds a few steps to undo history, so undoing a spin can take more than one press.
 - Thai names are supported.
 

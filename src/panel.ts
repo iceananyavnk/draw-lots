@@ -3,6 +3,7 @@ import { setReducedMotion } from "./hubs";
 import { error, log } from "./log";
 import { seedFrom } from "./hand";
 import { IMAGE_ITEM_LIMIT, MAX_ITEMS, isImageDataUrl, visibleItems, type DiscMeta, type WheelItem } from "./model";
+import { addEdit, hasEdits, initEdits, listChange, retryEdits, withEdits, type Change } from "./panel-edits";
 import { PANEL_HTML } from "./panel-html";
 import {
     addWheel,
@@ -14,13 +15,11 @@ import {
     onSpinEvent,
     readWheel,
     selectedWheelIds,
-    writeWheel,
     type SpinEvent,
     type WheelView,
 } from "./wheels";
 
 export const WEBVIEW_ID = "draw-lots:panel";
-const EDIT_DEBOUNCE_MS = 400;
 const MAX_NAME_LENGTH = 60;
 
 /** "new": no wheel is bound, and the first added item creates one. "edit": the panel edits the bound wheel. */
@@ -58,9 +57,6 @@ type PanelMessage =
     | { type: "setImage"; id: string; image: string }
     | { type: "removeImage"; id: string };
 
-/** A change waiting to be written to the target wheel. */
-type Change = (meta: DiscMeta) => DiscMeta;
-
 let mode: Mode = "new";
 /**
  * The current wheel the panel edits, by wheelId so swaps and spins keep it. It changes only
@@ -74,12 +70,6 @@ let addingWheel = false;
 let namesWhileCreating: string[] | null = null;
 /** The target wheel's meta as last read from the board. */
 let targetMeta: DiscMeta | null = null;
-/** Local list edits not yet written to the wheel; null when the wheel is up to date. */
-let working: WheelItem[] | null = null;
-/** Other changes (toggle, reset) waiting for the same write. */
-let queued: Change[] = [];
-let flushTimer: ReturnType<typeof setTimeout> | null = null;
-let flushing = false;
 let notice: string | null = null;
 /** Sound setting for this session; null until read from storage or changed. */
 let muted: boolean | null = null;
@@ -150,8 +140,9 @@ export function showNotice(text: string): void {
 // ---------------------------------------------------------------------------
 // State
 
-function currentItems(): WheelItem[] {
-    return mode === "new" ? [] : working ?? targetMeta?.items ?? [];
+/** The bound wheel with the edits made here that are not on the board yet. */
+function shownMeta(): DiscMeta | null {
+    return mode === "edit" && target && targetMeta ? withEdits(target, targetMeta) : null;
 }
 
 /** Image keys already sent since the last full state; reset by every full state. */
@@ -179,46 +170,33 @@ function panelItems(items: WheelItem[]): PanelItem[] {
     return rows;
 }
 
-function visibleCount(items: WheelItem[]): number {
-    if (mode !== "edit" || !targetMeta) return items.length;
-    return visibleItems({ ...targetMeta, items }).length;
-}
-
 function pushState(): void {
-    const meta = mode === "edit" ? targetMeta : null;
-    const items = currentItems();
+    const meta = shownMeta();
     const state: PanelState = {
         mode,
-        items: panelItems(items),
-        visibleCount: visibleCount(items),
+        items: panelItems(meta?.items ?? []),
+        visibleCount: meta ? visibleItems(meta).length : 0,
         imageLimit: IMAGE_ITEM_LIMIT,
         picked: meta?.picked ?? [],
         hasResult: (meta?.winnerId ?? null) !== null,
-        removePicked: pendingRemovePicked() ?? meta?.removePicked ?? true,
-        status: working !== null || queued.length > 0 || flushing ? "pending" : "idle",
+        removePicked: meta?.removePicked ?? true,
+        status: target && hasEdits(target) ? "pending" : "idle",
         max: MAX_ITEMS,
         notice,
     };
     post({ type: "state", state });
 }
 
-/** The toggle value a queued change will write, so the switch reflects the click at once. */
-let lastRemovePicked: boolean | null = null;
-function pendingRemovePicked(): boolean | null {
-    return queued.length > 0 ? lastRemovePicked : null;
-}
-
 async function setTarget(nextMode: Mode, wheelId: string | null): Promise<void> {
-    if (target && target !== wheelId && (working !== null || queued.length > 0)) {
-        // Leaving a wheel with unsaved edits: write them before switching.
-        await flush();
-    }
     mode = nextMode;
     if (target !== wheelId) {
+        // Unwritten edits of the wheel left behind are kept with it and still written.
         target = wheelId;
-        working = null;
-        queued = [];
-        targetMeta = wheelId ? await readWheel(wheelId) : null;
+        targetMeta = null;
+        const meta = wheelId ? await readWheel(wheelId) : null;
+        // The panel may have moved on to another wheel in the meantime.
+        if (target !== wheelId) return;
+        targetMeta = meta;
     }
     pushState();
 }
@@ -256,6 +234,7 @@ async function autoBind(): Promise<void> {
 }
 
 function onBoard(wheels: WheelView[]): void {
+    retryEdits();
     if (!target) return;
     const view = wheels.find((w) => w.meta.wheelId === target);
     if (!view) {
@@ -268,85 +247,41 @@ function onBoard(wheels: WheelView[]): void {
     }
     // Meta is the source of truth: another client's change shows up here.
     targetMeta = view.meta;
-    if ((working !== null || queued.length > 0) && !flushTimer && !flushing) void flush();
     pushState();
 }
 
 // ---------------------------------------------------------------------------
 // List operations
 
-function newItems(names: string[], room: number): WheelItem[] {
+function newItems(names: string[]): WheelItem[] {
     return names
         .map((n) => n.trim().slice(0, MAX_NAME_LENGTH))
         .filter((n) => n.length > 0)
-        .slice(0, Math.max(0, room))
         .map((name) => ({ id: generateId(), name }));
 }
 
-function applyListChange(change: (items: WheelItem[]) => WheelItem[]): void {
-    if (mode !== "edit" || !targetMeta) return;
-    working = change(working ?? targetMeta.items);
-    pushState();
-    scheduleFlush();
+/** Edits the bound wheel. It works while the wheel is still being read, so no edit is lost. */
+function edit(change: Change, delay?: number): void {
+    if (mode === "edit" && target) addEdit(target, change, delay);
 }
 
-function queueChange(change: Change): void {
-    queued.push(change);
-    pushState();
-    scheduleFlush(0);
+/** Adds items at the end, up to the limit. Items that are on the wheel already are not added again. */
+function addItems(added: WheelItem[]): void {
+    edit(
+        listChange((items) => {
+            const ids = new Set(items.map((it) => it.id));
+            return [...items, ...added.filter((it) => !ids.has(it.id))].slice(0, Math.max(items.length, MAX_ITEMS));
+        })
+    );
 }
 
-function scheduleFlush(delay = EDIT_DEBOUNCE_MS): void {
-    if (flushTimer) clearTimeout(flushTimer);
-    flushTimer = setTimeout(() => {
-        flushTimer = null;
-        void flush();
-    }, delay);
+function changeItem(id: string, change: (item: WheelItem) => WheelItem): void {
+    edit(listChange((items) => items.map((it) => (it.id === id ? change(it) : it))));
 }
 
-/**
- * Writes the pending list and queued changes to the target wheel in one write. A list
- * change clears a shown result (back to rest, same rotation). While the wheel spins the
- * write waits; the next board refresh after the spin retries it.
- */
-async function flush(): Promise<void> {
-    if (!target || flushing || (working === null && queued.length === 0)) return;
-    if (isBusy(target)) return;
-    flushing = true;
-    const wheelId = target;
-    const items = working;
-    const changes = queued;
-    working = null;
-    queued = [];
-    pushState();
-    try {
-        const result = await writeWheel(
-            wheelId,
-            (meta) => {
-                let next = meta;
-                if (items) {
-                    const ids = new Set(items.map((it) => it.id));
-                    next = { ...next, items, picked: next.picked.filter((id) => ids.has(id)), winnerId: null, labelDeg: undefined };
-                }
-                for (const change of changes) next = change(next);
-                return next;
-            },
-            items ? "list edit" : "panel setting"
-        );
-        if (result === "busy") {
-            // Keep the edits; newer ones made meanwhile win.
-            working ??= items;
-            queued = [...changes, ...queued];
-        }
-        if (result === "missing") log("panel edit dropped: wheel not on the board", { wheelId });
-    } catch (err) {
-        if (err instanceof UnauthorizedError) showNotice("Draw Lots needs access to the board. Re-enable it in the extension permissions.");
-        else error("panel write failed", { err });
-    } finally {
-        flushing = false;
-        pushState();
-        if (working !== null || queued.length > 0) scheduleFlush();
-    }
+function removeItems(ids: string[]): void {
+    const gone = new Set(ids);
+    edit(listChange((items) => items.filter((it) => !gone.has(it.id))));
 }
 
 // ---------------------------------------------------------------------------
@@ -414,44 +349,36 @@ export async function onPanelMessage(raw: unknown): Promise<void> {
             await saveMuted(message.muted).catch(() => undefined);
             return;
         case "add":
-            if (mode === "new") await createWheel(message.names);
-            else applyListChange((items) => [...items, ...newItems(message.names, MAX_ITEMS - items.length)]);
+            if (mode === "new" || namesWhileCreating) await createWheel(message.names);
+            else addItems(newItems(message.names));
             return;
         case "rename": {
             const name = message.name.trim().slice(0, MAX_NAME_LENGTH);
             if (!name) return;
-            applyListChange((items) => items.map((it) => (it.id === message.id ? { ...it, name } : it)));
+            changeItem(message.id, (it) => ({ ...it, name }));
             return;
         }
         case "remove":
-            applyListChange((items) => items.filter((it) => it.id !== message.id));
+            removeItems([message.id]);
             return;
         case "setImage":
             // An image change is a list edit: same debounce, same disc swap.
             if (!isImageDataUrl(message.image)) return;
-            applyListChange((items) => items.map((it) => (it.id === message.id ? { ...it, image: message.image } : it)));
+            changeItem(message.id, (it) => ({ ...it, image: message.image }));
             return;
         case "removeImage":
-            applyListChange((items) =>
-                items.map((it) => {
-                    if (it.id !== message.id) return it;
-                    const { image: _removed, ...rest } = it;
-                    return rest;
-                })
-            );
+            changeItem(message.id, ({ image: _removed, ...rest }) => rest);
             return;
         case "clear":
-            applyListChange(() => []);
+            // Only what the panel shows: a name added right after stays.
+            removeItems((shownMeta()?.items ?? []).map((it) => it.id));
             return;
         case "setRemovePicked":
-            if (mode !== "edit") return;
-            lastRemovePicked = message.value;
-            queueChange((meta) => ({ ...meta, removePicked: message.value }));
+            edit((meta) => ({ ...meta, removePicked: message.value }), 0);
             return;
         case "resetWheel":
             // Back to rest at the current rotation, with nothing picked, in one write.
-            if (mode !== "edit") return;
-            queueChange((meta) => ({ ...meta, picked: [], winnerId: null, labelDeg: undefined }));
+            edit((meta) => ({ ...meta, picked: [], winnerId: null, labelDeg: undefined }), 0);
             return;
     }
 }
@@ -466,14 +393,13 @@ async function createWheel(names: string[]): Promise<void> {
         namesWhileCreating.push(...names);
         return;
     }
-    const items = newItems(names, MAX_ITEMS);
+    const items = newItems(names).slice(0, MAX_ITEMS);
     if (items.length === 0) return;
     namesWhileCreating = [];
     addingWheel = true;
     try {
-        await addWheel(items);
-        // Bind even if the selection event was missed or arrived first.
-        await onSelection();
+        // The new wheel is selected too, but that event may come late or not at all.
+        await setTarget("edit", await addWheel(items));
     } catch (err) {
         if (err instanceof UnauthorizedError) showNotice("Draw Lots needs access to the board. Re-enable it in the extension permissions.");
         else error("creating a wheel failed", { err });
@@ -481,13 +407,22 @@ async function createWheel(names: string[]): Promise<void> {
         addingWheel = false;
         const later = namesWhileCreating;
         namesWhileCreating = null;
-        if (later.length > 0 && mode === "edit") {
-            applyListChange((current) => [...current, ...newItems(later, MAX_ITEMS - current.length)]);
-        }
+        if (later.length > 0) addItems(newItems(later));
     }
 }
 
 export function initPanel(): void {
+    initEdits({
+        changed: (wheelId) => {
+            // Until the wheel is read there is no list to show; the panel keeps the last one.
+            if (wheelId === target && targetMeta) pushState();
+        },
+        written: (wheelId, meta) => {
+            // The board may already have reported this write, or a later one by someone else.
+            if (wheelId === target && (!targetMeta || targetMeta.version <= meta.version)) targetMeta = meta;
+        },
+        denied: () => showNotice("Draw Lots needs access to the board. Re-enable it in the extension permissions."),
+    });
     onSelectionChanged(() => void onSelection());
     onBoardChanged(onBoard);
     onSpinEvent(onSpin);

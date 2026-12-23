@@ -5,6 +5,7 @@
 - Everyone on the board now sees the wheel spin, not just the person who clicked.
 - Wheels stay sharp when you enlarge them or zoom in. An existing wheel gets sharper the next time you spin or edit it.
 - A wheel now holds up to 50 items.
+- Names typed quickly are no longer lost, and the list no longer jumps back while the wheel updates.
 
 ## 0.1.5
 

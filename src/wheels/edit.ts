@@ -19,7 +19,7 @@ function overlaps(a: Rect, b: Rect, gap: number): boolean {
 
 /**
  * Places a new wheel at the viewport center, shifted right past any wheel it would overlap,
- * and selects it. This is the only place a placement offset is applied.
+ * and selects it. This is the only place a placement offset is applied. Returns the wheelId.
  */
 export async function addWheel(items: WheelItem[]): Promise<string> {
     const { rect: viewport } = unwrap(await call({ type: "command:camera:get-viewport-rect" }));
@@ -55,7 +55,7 @@ export async function addWheel(items: WheelItem[]): Promise<string> {
     log("added wheel", { wheelId: meta.wheelId, discId: id, rect });
     await call({ type: "command:scene:set-selection", req: { drawdyElementIds: [id] } });
     scheduleRefresh();
-    return id;
+    return wheelId;
 }
 
 /**

@@ -74,6 +74,12 @@ export type DiscMeta = {
     seed: number;
     /** On the image that turns during a spin only: the spin's timing, for other clients' sound and notch. */
     spin?: SpinSchedule;
+    /**
+     * Set on a disc that waits under the wheel so that every board has loaded its image before it
+     * is raised: the result of the running spin, or the disc the next spin turns. It is not part
+     * of the wheel until then.
+     */
+    ready?: "result" | "next";
 };
 
 export type Rect = { x: number; y: number; width: number; height: number };
@@ -108,6 +114,7 @@ function normalizeMeta(raw: Record<string, unknown>): DiscMeta | null {
         removePicked: typeof raw.removePicked === "boolean" ? raw.removePicked : true,
         seed: typeof raw.seed === "number" ? raw.seed : seedFrom(raw.wheelId),
         spin: readSchedule(raw.spin),
+        ready: raw.ready === "result" || raw.ready === "next" ? raw.ready : undefined,
     };
 }
 

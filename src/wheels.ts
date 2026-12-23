@@ -1,10 +1,11 @@
-import type { SubscribedDrawdyElement } from "@drawdy/driver-protocol";
+import type { DriverCommandRequest, SubscribedDrawdyElement } from "@drawdy/driver-protocol";
 import { call, generateId, sleep, unwrap } from "./host";
 import { animateSpin, discForHubElement, hubLookOf, isSuppressed, rekeyHub, releaseHub, removeHub, suppressHub, syncHubs, type HubLook } from "./hubs";
 import {
     HUB_RADIUS,
     META_KEY,
     MIN_ITEMS,
+    RESULT_HEIGHT,
     WHEEL_SIZE,
     discCenter,
     discScale,
@@ -31,8 +32,17 @@ const REST_POLL_MS = 100;
 const REST_TIMEOUT_MS = 10_000;
 /** Another client's spin counts as over this long after it should have stopped, if its result never comes. */
 const REMOTE_RESULT_GRACE_MS = 3000;
-/** Time given to a freshly added image to decode and paint before the image under it is removed. */
-const SWAP_SETTLE_MS = 150;
+/** Head start of a new image over the push that turns it: a board without the element yet ignores the push. */
+const PUSH_DELAY_MS = 150;
+/**
+ * How long a replaced disc stays under its replacement. The other boards download the new image,
+ * draw nothing until they have it, and cannot report when they do; the old disc covers that time.
+ */
+const RETIRE_AFTER_MS = 3000;
+/** When, into a spin, its result and the disc of the next one are drawn and added: the wheel is slow by then. */
+const PREPARE_AFTER_MS = 2000;
+/** Size of a waiting disc relative to the wheel, so its uneven rim never shows around the disc on top. */
+const READY_SCALE = 0.94;
 /** Clicks on discs that appeared or were dragged this recently never start a spin. */
 const CLICK_GUARD_MS = 500;
 const REFRESH_DELAY_MS = 50;
@@ -52,6 +62,7 @@ type Disc = {
     groupId?: string;
     /** Rotation of the element itself, on top of the rotation drawn into its image. */
     turnedDeg: number;
+    layer: number;
     /** Position in the scene order returned by Drawdy; higher is drawn later, on top. */
     z: number;
 };
@@ -79,6 +90,8 @@ const writing = new Set<string>();
 /** Disc ids this client is removing, so their removal is not taken for a user delete. */
 const ownRemovals = new Set<string>();
 const metaOfDisc = new Map<string, DiscMeta>();
+/** Replaced discs still under their replacement; see retire. */
+const retiring = new Set<string>();
 let ownSelectionUntil = 0;
 
 /** A disc as the panel sees it. */
@@ -151,14 +164,16 @@ function rectOf(el: SubscribedDrawdyElement): Rect | null {
     return { x: el.x, y: el.y, width: el.width, height: el.height };
 }
 
-async function queryBoard(): Promise<{ discs: Disc[]; legacyHubs: { id: string; locked: boolean }[] }> {
+/** The wheel discs on the board. `ready` holds the ones waiting to be raised, which are in no other list. */
+async function queryBoard(): Promise<{ discs: Disc[]; ready: Disc[]; legacyHubs: { id: string; locked: boolean }[] }> {
     const { drawdyElements } = unwrap(
         await call({
             type: "command:scene:get-drawdy-elements",
-            req: { properties: ["meta", "x", "y", "width", "height", "locked", "frameId", "groupId", "rotation"] },
+            req: { properties: ["meta", "x", "y", "width", "height", "locked", "frameId", "groupId", "rotation", "layer"] },
         })
     );
     const discs: Disc[] = [];
+    const ready: Disc[] = [];
     const legacyHubs: { id: string; locked: boolean }[] = [];
     for (const [z, el] of drawdyElements.entries()) {
         const meta = readMeta(el.meta);
@@ -168,9 +183,19 @@ async function queryBoard(): Promise<{ discs: Disc[]; legacyHubs: { id: string; 
         }
         const rect = rectOf(el);
         if (!meta || !rect) continue;
-        discs.push({ id: el.id, meta, rect, locked: el.locked === true, frameId: el.frameId, groupId: el.groupId, turnedDeg: ((el.rotation ?? 0) * 180) / Math.PI, z });
+        (meta.ready ? ready : discs).push({
+            id: el.id,
+            meta,
+            rect,
+            locked: el.locked === true,
+            frameId: el.frameId,
+            groupId: el.groupId,
+            turnedDeg: ((el.rotation ?? 0) * 180) / Math.PI,
+            layer: el.layer ?? 0,
+            z,
+        });
     }
-    return { discs, legacyHubs };
+    return { discs, ready, legacyHubs };
 }
 
 function noteAppeared(ids: string[]): void {
@@ -254,6 +279,33 @@ async function clearStackAt(wheelId: string, spot: { x: number; y: number }, kee
     await removeElements(others);
 }
 
+/**
+ * Takes replaced discs off the board once the other boards have had time to load the image on
+ * top of them. A "Picked" label sticks out below the new image, so it is cropped off right away.
+ */
+function retire(discs: Disc[]): void {
+    const fresh = discs.filter((d) => !retiring.has(d.id));
+    if (fresh.length === 0) return;
+    fresh.forEach((d) => retiring.add(d.id));
+    void sleep(RETIRE_AFTER_MS)
+        .then(() => removeElements(fresh))
+        .catch((err) => error("removing replaced discs failed", { err }))
+        .finally(() => fresh.forEach((d) => retiring.delete(d.id)));
+}
+
+type ElementUpdate = Extract<DriverCommandRequest, { type: "command:scene:update-drawdy-elements" }>["req"]["updates"][number];
+
+/** The update that crops the "Picked" label off a result disc, leaving the wheel where it is; none without a label. */
+function labelCrop(disc: Disc): ElementUpdate[] {
+    if (disc.rect.height <= disc.rect.width + 1) return [];
+    return [{ drawdyElementId: disc.id, properties: { crop: { topLeft: [0, 0], bottomRight: [1, disc.rect.width / disc.rect.height] } } }];
+}
+
+async function cropLabel(disc: Disc): Promise<void> {
+    const updates = labelCrop(disc);
+    if (updates.length > 0) await call({ type: "command:scene:update-drawdy-elements", req: { updates } });
+}
+
 function stackOf(disc: Disc, discs: Disc[]): Disc[] {
     return discs.filter((d) => d.id !== disc.id && d.meta.wheelId === disc.meta.wheelId && isStacked(d.rect, disc.rect));
 }
@@ -302,7 +354,7 @@ export function refreshNow(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
-    const { discs, legacyHubs } = await queryBoard();
+    const { discs, ready, legacyHubs } = await queryBoard();
     let remoteSpins: { discId: string; schedule: SpinSchedule; t0: number }[] = [];
 
     // Committed hubs from builds before the preview hub.
@@ -318,12 +370,14 @@ async function refresh(): Promise<void> {
         remoteSpins = await classifyAppeared(discs);
     }
 
-    for (const d of discs) {
+    // A waiting disc is known in advance, so the update that raises it is recognised as a spin.
+    ready.forEach((d) => seen.add(d.id));
+    for (const d of [...discs, ...ready]) {
         lastRect.set(d.id, d.rect);
         wheelOfDisc.set(d.id, d.meta.wheelId);
         metaOfDisc.set(d.id, d.meta);
-        rememberSpot(d.meta.wheelId, d.rect);
     }
+    for (const d of discs) rememberSpot(d.meta.wheelId, d.rect);
     // The top disc of every stack gets exactly one hub, centred on it; busy wheels manage their own.
     const owners = stackOwners(discs);
     const shown = owners.filter((d) => !isWorking(d.meta.wheelId) && !isSuppressed(d.id));
@@ -339,6 +393,15 @@ async function refresh(): Promise<void> {
 }
 
 type Decision = "own" | "restore" | "swap" | "new" | "copy";
+
+/** Records that another client is about to spin a wheel, and starts its sound. */
+function noteRemoteSpin(wheelId: string, schedule: SpinSchedule, startsInMs: number): void {
+    const spinMs = schedule.durationMs + REMOTE_RESULT_GRACE_MS;
+    remoteSpinUntil.set(wheelId, Date.now() + spinMs);
+    // If the result never comes, edits waiting for the spin are written on this refresh.
+    setTimeout(scheduleRefresh, spinMs + REFRESH_DELAY_MS);
+    emitSpin({ type: "start", wheelId, schedule, elapsedMs: -startsInMs, local: false });
+}
 
 /**
  * Classifies every disc that appeared since the last refresh and logs the decision. Only a
@@ -383,17 +446,11 @@ async function classifyAppeared(discs: Disc[]): Promise<{ discId: string; schedu
         log("disc appeared", { id: d.id, wheelId: d.meta.wheelId, version: d.meta.version, x: d.rect.x, y: d.rect.y, decision, reason });
 
         // Another client's spin: its spinning image carries the schedule, its result lands it.
-        // The image under the spinning one may already be gone, which makes the spinning one "new".
         if ((decision === "swap" || decision === "new") && d.meta.spin) {
-            const schedule = d.meta.spin;
-            const spinMs = schedule.durationMs + REMOTE_RESULT_GRACE_MS;
-            remoteSpinUntil.set(d.meta.wheelId, Date.now() + spinMs);
-            // If the result never comes, edits waiting for the spin are written on this refresh.
-            setTimeout(scheduleRefresh, spinMs + REFRESH_DELAY_MS);
-            // The push follows the image by SWAP_SETTLE_MS, and this refresh by REFRESH_DELAY_MS less.
-            const startsInMs = SWAP_SETTLE_MS - REFRESH_DELAY_MS;
-            remoteSpins.push({ discId: d.id, schedule, t0: performance.now() + startsInMs });
-            emitSpin({ type: "start", wheelId: d.meta.wheelId, schedule, elapsedMs: -startsInMs, local: false });
+            // The push follows the image by PUSH_DELAY_MS, and this refresh by REFRESH_DELAY_MS less.
+            const startsInMs = PUSH_DELAY_MS - REFRESH_DELAY_MS;
+            remoteSpins.push({ discId: d.id, schedule: d.meta.spin, t0: performance.now() + startsInMs });
+            noteRemoteSpin(d.meta.wheelId, d.meta.spin, startsInMs);
         } else if (!d.meta.spin && decision !== "own" && decision !== "copy") {
             const chimed = isSpunElsewhere(d.meta.wheelId);
             remoteSpinUntil.delete(d.meta.wheelId);
@@ -484,7 +541,82 @@ async function addReplacement(like: Disc, meta: DiscMeta): Promise<Disc> {
     metaOfDisc.set(id, meta);
     await rekeyHub(like.id, id, rect, lookOf(meta));
     // A freshly added element is drawn on top of everything.
-    return { id, meta, rect, locked: like.locked, frameId: like.frameId, turnedDeg: 0, z: Number.MAX_SAFE_INTEGER };
+    return { id, meta, rect, locked: like.locked, frameId: like.frameId, turnedDeg: 0, layer: like.layer, z: Number.MAX_SAFE_INTEGER };
+}
+
+const sameItems = (a: WheelItem[], b: WheelItem[]) =>
+    a.length === b.length && a.every((it, i) => it.id === b[i].id && it.name === b[i].name && it.image === b[i].image);
+
+/** True when the disc on the board already shows exactly what the next spin turns. */
+const showsNextSpin = (meta: DiscMeta) => meta.winnerId === null && visibleItems(meta).length === spinnableItems(meta).length;
+
+/** True when a waiting disc shows what a wheel with `meta` spins next. */
+const fitsNext = (waiting: Disc, meta: DiscMeta) =>
+    waiting.meta.ready === "next" && waiting.meta.wheelId === meta.wheelId && sameItems(visibleItems(waiting.meta), spinnableItems(meta));
+
+const sameAngle = (a: number, b: number) => Math.abs(normalizeDeg(a - b + 180) - 180) < 1;
+
+/** An image for a disc that waits under `over`, slightly smaller than it. A result is squeezed so its label stays hidden too. */
+async function waitingElement(over: Disc, meta: DiscMeta) {
+    const image = await renderMeta(meta);
+    const size = over.rect.width * READY_SCALE;
+    const inset = (over.rect.width - size) / 2;
+    const id = generateId();
+    seen.add(id);
+    metaOfDisc.set(id, meta);
+    return { ...discElement(id, { x: over.rect.x + inset, y: over.rect.y + inset, width: size, height: size }, image.blob, meta, over.frameId), layer: over.layer - 1 };
+}
+
+/**
+ * Puts the discs a wheel needs soon under `disc`, and removes waiting discs that no longer fit:
+ * the one the next spin turns, for a wheel that shows or is about to show `meta`, and with
+ * `landing` also the result `meta` itself. Every board loads the images while they wait, so
+ * neither the click nor the landing has anything to draw, send or load. Drawdy adds an image
+ * only once it is uploaded, so the result goes first and `onResult` tells when it is there.
+ */
+async function prepare(disc: Disc, meta: DiscMeta, landing = false, onResult?: () => void): Promise<void> {
+    const needed = !showsNextSpin(meta) && spinnableItems(meta).length >= MIN_ITEMS;
+    const { discs, ready } = await queryBoard();
+    const waiting = ready.filter((d) => d.meta.wheelId === meta.wheelId);
+    const keep = needed ? waiting.find((d) => fitsNext(d, meta) && sameAngle(d.meta.rotationDeg, meta.rotationDeg)) : undefined;
+    const current = discs.find((d) => d.id === disc.id);
+    if (current) {
+        const metas: DiscMeta[] = [];
+        if (landing) metas.push({ ...meta, ready: "result" });
+        if (needed && !keep) metas.push({ ...meta, winnerId: null, labelDeg: undefined, spin: undefined, ready: "next" });
+        for (const m of metas) {
+            const element = await waitingElement(current, m);
+            unwrap(await call({ type: "command:scene:add-drawdy-elements", req: { elements: [element] } }));
+            log("disc prepared", { wheelId: meta.wheelId, ready: m.ready, discId: element.drawdyElementId });
+            if (m.ready === "result") onResult?.();
+        }
+    }
+    await removeElements(waiting.filter((d) => d !== keep));
+}
+
+/** The update that brings a waiting disc up over `over`, at the size of the wheel. */
+function raise(waiting: Disc, over: Disc, layer: number, meta: DiscMeta): { disc: Disc; update: ElementUpdate } {
+    const height = over.rect.width * (meta.winnerId === null ? 1 : RESULT_HEIGHT / WHEEL_SIZE);
+    const rect: Rect = { x: over.rect.x, y: over.rect.y, width: over.rect.width, height };
+    // Known before the update comes back, so the new size is not taken for a resize.
+    metaOfDisc.set(waiting.id, meta);
+    lastRect.set(waiting.id, rect);
+    return {
+        disc: { ...waiting, meta, rect, layer, locked: over.locked, frameId: over.frameId },
+        update: {
+            drawdyElementId: waiting.id,
+            properties: { transform: { x: rect.x, y: rect.y }, width: rect.width, height: rect.height, layer, locked: over.locked, meta: { [META_KEY]: meta } },
+        },
+    };
+}
+
+const layerAbove = (disc: Disc, discs: Disc[]) => Math.max(...[disc, ...stackOf(disc, discs)].map((d) => d.layer)) + 1;
+
+/** Removes the waiting discs of a wheel that is no longer on the board. */
+async function dropWaiting(wheelId: string): Promise<void> {
+    const { discs, ready } = await queryBoard();
+    if (discs.some((d) => d.meta.wheelId === wheelId)) return;
+    await removeElements(ready.filter((d) => d.meta.wheelId === wheelId));
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +640,7 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
         return;
     }
 
-    const { discs } = await queryBoard();
+    const { discs, ready } = await queryBoard();
     const disc = discs.find((d) => d.id === discId);
     if (!disc) {
         log("spin ignored: disc no longer on the board", { discId });
@@ -544,13 +676,19 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
     spinning.add(wheelId);
     let started = false;
     let landed = false;
+    let preparing: Promise<void> = Promise.resolve();
+    let resultPrepared: Promise<void> = Promise.resolve();
     try {
         log("spin trigger: scene:click on preview hub", { wheelId, discId, cursor: trigger.cursor });
         quietSelection();
-        await call({ type: "command:scene:clear-selection" });
+        void call({ type: "command:scene:clear-selection" });
 
         const count = spinnable.length;
-        const startDeg = shownDeg(disc);
+        // Nothing between the click and the push may draw, upload or wait: turn the disc that is
+        // on the board, or raise the one that waits under a result.
+        const inPlace = showsNextSpin(disc.meta);
+        const waiting = inPlace ? undefined : ready.find((d) => fitsNext(d, disc.meta));
+        const startDeg = shownDeg(waiting ?? disc);
         const target = pickSpin(count, startDeg, cryptoRandom);
         const push = pushFor(target.deltaDeg);
         const schedule: SpinSchedule = { durationMs: push.durationMs, startDeg, deltaDeg: target.deltaDeg, count, decay: push.decay };
@@ -564,38 +702,67 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
             deltaDeg: Number(target.deltaDeg.toFixed(2)),
         });
 
-        // The image that turns shows only the spinnable items (the previous winner leaves here when
-        // picked names are removed), has its labels flipped for the final rotation, and is never a
-        // result image (those are taller than the wheel). It carries the schedule, so other clients
-        // know the wheel is spinning and can play its sound and move its notch.
-        const turning = await addReplacement(disc, {
-            ...disc.meta,
-            rotationDeg: startDeg,
-            winnerId: null,
-            labelDeg: target.finalDeg,
-            spin: schedule,
-            version: disc.meta.version + 1,
-        });
-        // A board that does not have the element yet when the push arrives ignores the push.
-        await sleep(SWAP_SETTLE_MS);
-        await removeElements([disc, ...stackOf(disc, discs)]);
-
+        // The schedule in the meta tells other clients that the wheel is spinning, for its sound and notch.
+        let turning: Disc;
+        if (inPlace || waiting) {
+            const from = waiting ?? disc;
+            const meta: DiscMeta = { ...disc.meta, rotationDeg: from.meta.rotationDeg, winnerId: null, labelDeg: from.meta.labelDeg, spin: schedule, version: disc.meta.version + 1 };
+            const updates: ElementUpdate[] = [];
+            if (waiting) {
+                const raised = raise(waiting, disc, layerAbove(disc, discs), meta);
+                turning = raised.disc;
+                updates.push(raised.update, ...labelCrop(disc));
+            } else {
+                turning = { ...disc, meta };
+                metaOfDisc.set(disc.id, meta);
+                updates.push({ drawdyElementId: disc.id, properties: { meta: { [META_KEY]: meta } } });
+            }
+            await call({ type: "command:scene:update-drawdy-elements", req: { updates } });
+            if (waiting) retire([disc]);
+        } else {
+            // A result without a waiting disc, e.g. a copy of a wheel or a board from an earlier version.
+            // A result is up: its picked name leaves the wheel, or its dimming and label go. This image
+            // has its labels turned for the final rotation.
+            turning = await addReplacement(disc, {
+                ...disc.meta,
+                rotationDeg: startDeg,
+                winnerId: null,
+                labelDeg: target.finalDeg,
+                spin: schedule,
+                version: disc.meta.version + 1,
+            });
+            await cropLabel(disc);
+            retire([disc]);
+            await sleep(PUSH_DELAY_MS);
+        }
         // One push; from here on Drawdy turns the disc on every board and saves where it stops.
         // Not applied when the disc is gone or grouped, the board is view-only, or physics is off.
         const pushed = await call({
             type: "command:scene:apply-force",
             req: { drawdyElementId: turning.id, force: { x: 0, y: 0 }, torque: push.torque, body: WHEEL_BODY },
         });
+        const pushedAt = performance.now();
         const applied = pushed.res.value?.applied === true;
+        retire(stackOf(disc, discs));
+        if (waiting) await rekeyHub(disc.id, turning.id, turning.rect, lookOf(turning.meta));
         let stopped = turning;
         let finalDeg = target.finalDeg;
         if (applied) {
             started = true;
             emitSpin({ type: "start", wheelId, schedule, elapsedMs: 0, local: true });
-            void animateSpin(turning.id, schedule, performance.now());
+            void animateSpin(turning.id, schedule, pushedAt);
+            const expected = resultMeta(turning.meta, spinnable[target.winnerIndex].id, target.finalDeg);
+            resultPrepared = new Promise((resolve) => {
+                preparing = sleep(PREPARE_AFTER_MS)
+                    .then(() => prepare(turning, expected, true, resolve))
+                    .catch((err) => error("preparing the result failed", { err }))
+                    .finally(resolve);
+            });
             const rest = await waitForRest(turning, push.durationMs);
             if (!rest) {
                 log("spin cancelled: disc left the board", { discId: turning.id });
+                await preparing;
+                await dropWaiting(wheelId);
                 return;
             }
             stopped = rest.disc;
@@ -607,26 +774,44 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
         // The wedge under the notch wins, wherever the disc really stopped: someone may have turned it by hand.
         const winner = spinnable[wedgeAtNotch(count, finalDeg)];
         landed = true;
-        const result = await addReplacement(stopped, {
-            ...stopped.meta,
-            rotationDeg: finalDeg,
-            labelDeg: undefined,
-            spin: undefined,
-            winnerId: winner.id,
-            picked: stopped.meta.removePicked ? [...stopped.meta.picked, winner.id] : stopped.meta.picked,
-            version: stopped.meta.version + 1,
-        });
-        await sleep(SWAP_SETTLE_MS);
-        // One removal: the turned image plus any disc of this wheel an undo restored at this spot during the spin.
-        const { discs: now } = await queryBoard();
-        const restored = stackOf(result, now).filter((d) => d.id !== turning.id);
-        if (restored.length > 0) log("removing discs restored during the spin", { ids: restored.map((d) => d.id) });
-        await removeElements([stopped, ...restored]);
+        await resultPrepared;
+        const board = await queryBoard();
+        const prepared = board.ready.find(
+            (d) => d.meta.ready === "result" && d.meta.wheelId === wheelId && d.meta.winnerId === winner.id && d.meta.version > stopped.meta.version && sameAngle(d.meta.rotationDeg, finalDeg)
+        );
+        let result: Disc;
+        if (prepared) {
+            const raised = raise(prepared, stopped, layerAbove(stopped, board.discs), { ...prepared.meta, ready: undefined });
+            result = raised.disc;
+            await call({ type: "command:scene:update-drawdy-elements", req: { updates: [raised.update] } });
+            await rekeyHub(stopped.id, result.id, result.rect, lookOf(result.meta));
+        } else {
+            // Turned by hand, or not turned at all: this result was not foreseen.
+            result = await addReplacement(stopped, resultMeta(stopped.meta, winner.id, finalDeg));
+        }
+        // The turned disc, plus any disc of this wheel an undo restored at this spot during the spin.
+        retire([stopped, ...stackOf(result, (await queryBoard()).discs)]);
+        // Usually done during the spin; again here if the disc was turned by hand or the spin was not applied.
+        await preparing;
+        await prepare(result, result.meta);
     } finally {
         if (started && !landed) emitSpin({ type: "cancel", wheelId });
         spinning.delete(wheelId);
         scheduleRefresh();
     }
+}
+
+/** The meta of the result a spin of `meta` ends with. */
+function resultMeta(meta: DiscMeta, winnerId: string, finalDeg: number): DiscMeta {
+    return {
+        ...meta,
+        rotationDeg: finalDeg,
+        labelDeg: undefined,
+        spin: undefined,
+        winnerId,
+        picked: meta.removePicked ? [...meta.picked, winnerId] : meta.picked,
+        version: meta.version + 1,
+    };
 }
 
 /**
@@ -709,7 +894,10 @@ export async function onDragEnd(): Promise<void> {
     scheduleRefresh();
 }
 
-/** A disc whose size changed outside a drag is being resized: hide the hub until updates stop. */
+/**
+ * A disc whose width changed outside a drag is being resized: hide the hub until updates stop.
+ * The height alone changes when a replaced disc loses its label (cropLabel), which is no resize.
+ */
 export async function onDiscUpdated(el: SubscribedDrawdyElement): Promise<void> {
     if (!seen.has(el.id)) {
         scheduleRefresh();
@@ -717,9 +905,26 @@ export async function onDiscUpdated(el: SubscribedDrawdyElement): Promise<void> 
     }
     const rect = rectOf(el);
     if (!rect) return;
+    // Another client raised a waiting disc, or is about to spin this one as it is.
+    const meta = readMeta(el.meta);
+    const known = metaOfDisc.get(el.id);
+    if (meta && meta !== "legacy-hub" && known && !meta.ready && !spinning.has(meta.wheelId)) {
+        const t0 = performance.now();
+        const spins = meta.spin && meta.version > known.version ? meta.spin : undefined;
+        if (known.ready || spins) metaOfDisc.set(el.id, meta);
+        if (spins) noteRemoteSpin(meta.wheelId, spins, 0);
+        else if (known.ready) remoteSpinUntil.delete(meta.wheelId);
+        if (known.ready) {
+            // The hub moves to the raised disc, whose new size is no resize.
+            lastRect.set(el.id, rect);
+            const from = [...wheelOfDisc].find(([id, wheelId]) => id !== el.id && wheelId === meta.wheelId && hubLookOf(id))?.[0];
+            if (from) await rekeyHub(from, el.id, rect, lookOf(meta));
+        }
+        if (spins) void animateSpin(el.id, spins, t0);
+    }
     const previous = lastRect.get(el.id);
     lastRect.set(el.id, rect);
-    const resized = previous !== undefined && (Math.abs(previous.width - rect.width) > 0.5 || Math.abs(previous.height - rect.height) > 0.5);
+    const resized = previous !== undefined && Math.abs(previous.width - rect.width) > 0.5;
     if (!resized && !resizeTimers.has(el.id)) {
         const moved = previous !== undefined && (Math.abs(previous.x - rect.x) > 0.5 || Math.abs(previous.y - rect.y) > 0.5);
         if (moved && !draggedDiscs.includes(el.id)) {
@@ -754,7 +959,14 @@ export async function onDiscRemoved(id: string): Promise<void> {
     lastRect.delete(id);
     await removeHub(id);
     if (!own && rect && wheelId && wasSelected(id)) {
-        await clearStackAt(wheelId, rect, null, (await queryBoard()).discs, "delete");
+        const { discs } = await queryBoard();
+        // Under a newer disc it was replaced by another client (a spin or a list edit), not deleted.
+        const version = metaOfDisc.get(id)?.version ?? 0;
+        const replaced = discs.some((d) => d.meta.wheelId === wheelId && isStacked(d.rect, rect) && d.meta.version > version);
+        if (!replaced) {
+            await clearStackAt(wheelId, rect, null, discs, "delete");
+            if (!spinning.has(wheelId)) await dropWaiting(wheelId);
+        }
     }
     scheduleRefresh();
 }
@@ -849,6 +1061,7 @@ export async function writeWheel(wheelId: string, change: (meta: DiscMeta) => Di
             });
             metaOfDisc.set(disc.id, next);
             await rekeyHub(disc.id, disc.id, disc.rect, lookOf(next));
+            await prepare(disc, next);
             return "done";
         }
 
@@ -857,13 +1070,13 @@ export async function writeWheel(wheelId: string, change: (meta: DiscMeta) => Di
         // A disc left turned (by hand, or by a spin whose client went away) is redrawn as it stands.
         const standing = disc.meta.winnerId === null && disc.turnedDeg !== 0 ? { rotationDeg: shownDeg(disc), labelDeg: undefined } : {};
         const replacement = await addReplacement(disc, { ...next, ...standing, spin: undefined });
-        await sleep(SWAP_SETTLE_MS);
-        quietSelection();
-        await removeElements([disc, ...stackOf(disc, discs)]);
+        await cropLabel(disc);
+        retire([disc, ...stackOf(disc, discs)]);
         if (wasSelected) {
             quietSelection();
             await call({ type: "command:scene:set-selection", req: { drawdyElementIds: [replacement.id] } });
         }
+        await prepare(replacement, replacement.meta);
         log("wheel swapped", { reason, wheelId, from: disc.id, to: replacement.id, version: next.version });
         return "done";
     } finally {

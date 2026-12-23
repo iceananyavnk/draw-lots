@@ -34,7 +34,7 @@ const showsNextSpin = (meta: DiscMeta) => meta.winnerId === null && visibleItems
 export function upcomingMeta(meta: DiscMeta): DiscMeta | null {
     const state = hubState(meta);
     if (state === "disabled" || (state === "spin" && showsNextSpin(meta))) return null;
-    return { ...meta, picked: state === "reset" ? [] : meta.picked, winnerId: null, labelDeg: undefined, spin: undefined };
+    return { ...meta, picked: state === "reset" ? [] : meta.picked, winnerId: null, spin: undefined };
 }
 
 /** The waiting disc that shows the same wheel as `meta`, which has no result. */

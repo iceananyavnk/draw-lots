@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - Everyone on the board now sees the wheel spin, not just the person who clicked.
 - Wheels stay sharp when you enlarge them or zoom in. An existing wheel gets sharper the next time you spin or edit it.

@@ -222,15 +222,17 @@ async function land(stopped: Disc, spinnable: WheelItem[], finalDeg: number, pre
             d.meta.version > stopped.meta.version &&
             sameAngle(d.meta.rotationDeg, finalDeg)
     );
+    // It may have been dragged since it stopped.
+    const at = discs.find((d) => d.id === stopped.id) ?? stopped;
     let result: Disc;
     if (prepared) {
-        const raised = raise(prepared, stopped, layerAbove(stopped, discs), { ...prepared.meta, ready: undefined });
+        const raised = raise(prepared, at, layerAbove(at, discs), { ...prepared.meta, ready: undefined });
         result = raised.disc;
         await updateElements([raised.update]);
         await rekeyHub(stopped.id, result.id, result.rect, lookOf(result.meta));
     } else {
         // Turned by hand, or not turned at all: this result was not foreseen.
-        result = await addReplacement(stopped, resultMeta(stopped.meta, winner.id, finalDeg));
+        result = await addReplacement(at, resultMeta(stopped.meta, winner.id, finalDeg));
     }
     // The turned disc, plus any disc of this wheel an undo restored at this spot during the spin.
     retire([stopped, ...stackOf(result, (await queryBoard()).discs)]);

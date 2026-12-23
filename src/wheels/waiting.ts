@@ -1,13 +1,24 @@
-/** Discs that wait under the wheel, so every board has their image before they are shown. */
+/** Discs that wait on the board, too small to see, so every board has their image before they are shown. */
 import { call, generateId, unwrap } from "../host";
 import { log } from "../log";
 import { META_KEY, RESULT_HEIGHT, WHEEL_SIZE, hubState, normalizeDeg, spinnableItems, visibleItems, type DiscMeta, type Rect, type WheelItem } from "../model";
 import { renderMeta } from "../render";
-import { discElement, queryBoard, removeElements, stackOf, type ElementUpdate } from "./board";
+import { discElement, queryBoard, removeElements, stackOf, updateElements, type ElementUpdate } from "./board";
 import { lastRect, metaOfDisc, seen, type Disc } from "./state";
 
-/** Size of a waiting disc relative to the wheel, so its uneven rim never shows around the disc on top. */
-const READY_SCALE = 0.94;
+/**
+ * Width and height of a waiting disc in board units: far below a pixel at any zoom, so it stays
+ * unseen when the wheel is moved away. Drawdy still loads its image, in full resolution.
+ */
+const WAITING_SIZE = 0.01;
+
+/** The spot of a waiting disc: under the hub of the wheel at `over`. */
+const waitingRect = (over: Rect): Rect => ({
+    x: over.x + (over.width - WAITING_SIZE) / 2,
+    y: over.y + (over.width - WAITING_SIZE) / 2,
+    width: WAITING_SIZE,
+    height: WAITING_SIZE,
+});
 
 const sameItems = (a: WheelItem[], b: WheelItem[]) =>
     a.length === b.length && a.every((it, i) => it.id === b[i].id && it.name === b[i].name && it.image === b[i].image);
@@ -32,15 +43,13 @@ export const findWaiting = (ready: Disc[], meta: DiscMeta): Disc | undefined =>
 
 export const sameAngle = (a: number, b: number) => Math.abs(normalizeDeg(a - b + 180) - 180) < 1;
 
-/** An image for a disc that waits under `over`, slightly smaller than it. A result is squeezed so its label stays hidden too. */
+/** An image for a disc that waits under `over`. */
 async function waitingElement(over: Disc, meta: DiscMeta) {
     const image = await renderMeta(meta);
-    const size = over.rect.width * READY_SCALE;
-    const inset = (over.rect.width - size) / 2;
     const id = generateId();
     seen.add(id);
     metaOfDisc.set(id, meta);
-    return { ...discElement(id, { x: over.rect.x + inset, y: over.rect.y + inset, width: size, height: size }, image.blob, meta, over.frameId), layer: over.layer - 1 };
+    return { ...discElement(id, waitingRect(over.rect), image.blob, meta, over.frameId), layer: over.layer - 1 };
 }
 
 /**
@@ -82,12 +91,25 @@ export function raise(waiting: Disc, over: Disc, layer: number, meta: DiscMeta):
         disc: { ...waiting, meta, rect, layer, locked: over.locked, frameId: over.frameId },
         update: {
             drawdyElementId: waiting.id,
-            properties: { transform: { x: rect.x, y: rect.y }, width: rect.width, height: rect.height, layer, locked: over.locked, meta: { [META_KEY]: meta } },
+            properties: { transform: { x: rect.x, y: rect.y }, width: rect.width, height: rect.height, layer, locked: over.locked, frameId: over.frameId ?? null, meta: { [META_KEY]: meta } },
         },
     };
 }
 
 export const layerAbove = (disc: Disc, discs: Disc[]) => Math.max(...[disc, ...stackOf(disc, discs)].map((d) => d.layer)) + 1;
+
+/** Shrinks waiting discs left by an earlier build, which were nearly as large as the wheel. */
+export async function hideWaiting(ready: Disc[]): Promise<void> {
+    const visible = ready.filter((d) => d.rect.width > 1);
+    if (visible.length === 0) return;
+    log("hiding waiting discs", { ids: visible.map((d) => d.id) });
+    await updateElements(
+        visible.map((d) => {
+            const { x, y, width, height } = waitingRect(d.rect);
+            return { drawdyElementId: d.id, properties: { transform: { x, y }, width, height } };
+        })
+    );
+}
 
 /** Removes the waiting discs of a wheel that is no longer on the board. */
 export async function dropWaiting(wheelId: string): Promise<void> {

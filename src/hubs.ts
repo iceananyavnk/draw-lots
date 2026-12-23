@@ -28,6 +28,8 @@ const discByHubElement = new Map<string, string>();
 const suppressed = new Set<string>();
 const creating = new Map<string, Promise<void>>();
 const frames = new Map<string, Promise<string[]>>();
+/** The spin each disc is in, until it is over. */
+const spins = new Map<string, { schedule: SpinSchedule; t0: number }>();
 
 function hubFrames(look: HubLook): Promise<string[]> {
     const key = `${look.seed}:${look.state}`;
@@ -124,12 +126,18 @@ export async function showHub(discId: string, discRect: Rect, look: HubLook, fad
 /** Hides the hub until releaseHub, e.g. for the length of a drag or resize. */
 export async function suppressHub(discId: string): Promise<void> {
     suppressed.add(discId);
-    await removeHub(discId);
+    // A hub still being created would otherwise appear after this.
+    await creating.get(discId);
+    if (suppressed.has(discId)) await removeHub(discId);
 }
 
 export async function releaseHub(discId: string, discRect: Rect | null, look: HubLook): Promise<void> {
     suppressed.delete(discId);
-    if (discRect) await showHub(discId, discRect, look, true);
+    if (!discRect) return;
+    await showHub(discId, discRect, look, true);
+    // Dropped while still spinning: pick the animation up where it is now.
+    const spin = spins.get(discId);
+    if (spin) void animateSpin(discId, spin.schedule, spin.t0);
 }
 
 export function isSuppressed(discId: string): boolean {
@@ -250,6 +258,11 @@ function bounceLift(t: number): number {
  * so the hub never lags behind the wheel.
  */
 export async function animateSpin(discId: string, schedule: SpinSchedule, t0: number): Promise<void> {
+    const spin = { schedule, t0 };
+    spins.set(discId, spin);
+    setTimeout(() => {
+        if (spins.get(discId) === spin) spins.delete(discId);
+    }, t0 + schedule.durationMs - performance.now());
     const hub = hubs.get(discId);
     if (!hub || reducedMotion) return;
     const ticks = tickTimes(schedule);

@@ -4,10 +4,11 @@ import { animateSpin, isSuppressed, syncHubs } from "../hubs";
 import { error, log } from "../log";
 import { META_KEY, type Rect } from "../model";
 import type { SpinSchedule } from "../spin-schedule";
-import { isStacked, queryBoard, removeElements, stackOwners } from "./board";
+import { isRetiring, isStacked, queryBoard, removeElements, stackOwners } from "./board";
 import { emitBoard, emitSpin } from "./events";
 import { isSelected } from "./selection";
 import { isSpunElsewhere, isWorking, lastRect, lookOf, metaOfDisc, noteAppeared, ownAdds, pendingAppeared, remoteSpinUntil, seen, wheelOfDisc, type Disc } from "./state";
+import { hideWaiting } from "./waiting";
 
 /** Another client's spin counts as over this long after it should have stopped, if its result never comes. */
 const REMOTE_RESULT_GRACE_MS = 3000;
@@ -82,6 +83,7 @@ async function refresh(): Promise<void> {
     if (firstRefresh) {
         firstRefresh = false;
         discs.forEach((d) => seen.add(d.id));
+        await hideWaiting(ready);
     } else {
         remoteSpins = await classifyAppeared(discs);
     }
@@ -95,7 +97,7 @@ async function refresh(): Promise<void> {
     }
     for (const d of discs) rememberSpot(d.meta.wheelId, d.rect);
     // The top disc of every stack gets exactly one hub, centred on it; busy wheels manage their own.
-    const owners = stackOwners(discs);
+    const owners = stackOwners(discs).filter((d) => !isRetiring(d.id));
     const shown = owners.filter((d) => !isWorking(d.meta.wheelId) && !isSuppressed(d.id));
     const keepBusy = (discId: string) => discs.some((d) => d.id === discId && isWorking(d.meta.wheelId));
     await syncHubs(

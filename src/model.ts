@@ -8,7 +8,6 @@ export const RIM_MARGIN = 8;
 /** Side of the disc image; the wheel center is at its middle. */
 export const WHEEL_SIZE = 2 * (RIM_RADIUS + RIM_MARGIN);
 export const HUB_RADIUS = 38;
-export const PIXEL_RATIO = 2;
 
 /** Hub image layout: the circle plus the notch above it. */
 export const NOTCH_HEIGHT = 14;
@@ -25,8 +24,16 @@ export const PILL_GAP = 164 - (RIM_RADIUS + RIM_MARGIN);
 export const PILL_HEIGHT = 44;
 export const RESULT_HEIGHT = WHEEL_SIZE + PILL_GAP + PILL_HEIGHT;
 
+/** Drawdy scales larger images down to this many pixels on the longest side. */
+const MAX_IMAGE_SIDE_PX = 2048;
+/**
+ * Image pixels per canvas unit: the most Drawdy keeps, so a wheel stays sharp when it is
+ * enlarged or zoomed into. The hub uses the same ratio, to look the same as the wheel around it.
+ */
+export const PIXEL_RATIO = MAX_IMAGE_SIDE_PX / RESULT_HEIGHT;
+
 export const MIN_ITEMS = 2;
-export const MAX_ITEMS = 20;
+export const MAX_ITEMS = 50;
 
 export const META_KEY = "drawLots";
 
@@ -65,7 +72,7 @@ export type DiscMeta = {
     removePicked: boolean;
     /** Seed of the hand-drawn wobble: derived from the wheelId at creation and kept by copies. */
     seed: number;
-    /** On the image that turns during a spin only: the spin's timing, for other clients' sound. */
+    /** On the image that turns during a spin only: the spin's timing, for other clients' sound and notch. */
     spin?: SpinSchedule;
 };
 
@@ -107,8 +114,8 @@ function normalizeMeta(raw: Record<string, unknown>): DiscMeta | null {
 function readSchedule(raw: unknown): SpinSchedule | undefined {
     if (typeof raw !== "object" || raw === null) return undefined;
     const s = raw as Record<string, unknown>;
-    const ok = ["durationMs", "startDeg", "deltaDeg", "count"].every((k) => typeof s[k] === "number" && Number.isFinite(s[k]));
-    return ok ? { durationMs: s.durationMs as number, startDeg: s.startDeg as number, deltaDeg: s.deltaDeg as number, count: s.count as number } : undefined;
+    const ok = ["durationMs", "startDeg", "deltaDeg", "count", "decay"].every((k) => typeof s[k] === "number" && Number.isFinite(s[k]));
+    return ok ? { durationMs: s.durationMs as number, startDeg: s.startDeg as number, deltaDeg: s.deltaDeg as number, count: s.count as number, decay: s.decay as number } : undefined;
 }
 
 /** Reads the disc meta, or "legacy-hub" for a committed hub written by builds before the preview hub. */

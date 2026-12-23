@@ -96,9 +96,9 @@ export class HandWheel {
         ctx.closePath();
     }
 
-    /** The winner outline: inset 6 from the rim, 7 from the hub, 6 along each separator. */
-    traceWinner(ctx: Ctx, a0: number, a1: number): void {
-        const d = 6 / ((this.rim + this.hub) / 2);
+    /** The winner outline: inset 6 from the rim, 7 from the hub, `inset` along each separator. */
+    traceWinner(ctx: Ctx, a0: number, a1: number, inset: number): void {
+        const d = inset / ((this.rim + this.hub) / 2);
         const pts = [polar(this.hub + 7, a0 + d), ...this.rimPts(this.rim - 6, a0 + d, a1 - d), polar(this.hub + 7, a1 - d)];
         ctx.beginPath();
         ctx.moveTo(pts[0][0], pts[0][1]);

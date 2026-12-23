@@ -45,6 +45,7 @@ const NOTCH_PIVOT_Y = -HUB_RADIUS + 8;
 const HUB_SEED_OFFSET = 7;
 const DIMMED_ALPHA = 0.35;
 const WINNER_STROKE = 5;
+const WINNER_INSET = 6;
 const WINNER_OPACITY = 0.95;
 const PILL_FILL = "#FFFFFF";
 const PILL_BORDER = 2;
@@ -61,6 +62,9 @@ const WEDGE_STEPS: TextStep[] = [
     { size: 12, weight: 500 },
     { size: 11, weight: 500 },
 ];
+/** Wedges get too thin for the sizes above on a wheel with more items than this. */
+const DENSE_FROM = 20;
+const DENSE_STEPS: TextStep[] = [...WEDGE_STEPS, ...[10, 9, 8, 7, 6].map((size) => ({ size, weight: 500 }))];
 const TEXT_PADDING = 24;
 const HUB_LABEL: TextStep = { size: 15, weight: 700 };
 const PILL_LABEL_STEP: TextStep = { size: 13, weight: 500 };
@@ -113,7 +117,7 @@ export function wedgeColors(count: number): string[] {
  * rotation, lies strictly between 180 and 360 degrees. Radial text there would read
  * upside down, so it is turned 180 degrees about its own center.
  */
-export function isLeftHalf(index: number, count: number, rotationDeg: number): boolean {
+function isLeftHalf(index: number, count: number, rotationDeg: number): boolean {
     const deg = normalizeDeg(((index + 0.5) * 360) / count + rotationDeg);
     return deg > 180 && deg < 360;
 }
@@ -150,7 +154,7 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
     const labelDeg = input.labelDeg ?? rotationDeg;
     const hasResult = winnerIndex !== null && items[winnerIndex] !== undefined;
     const height = hasResult ? RESULT_HEIGHT : WHEEL_SIZE;
-    const canvas = new OffscreenCanvas(WHEEL_SIZE * PIXEL_RATIO, height * PIXEL_RATIO);
+    const canvas = new OffscreenCanvas(Math.round(WHEEL_SIZE * PIXEL_RATIO), Math.round(height * PIXEL_RATIO));
     const ctx = canvas.getContext("2d") as Ctx;
     ctx.scale(PIXEL_RATIO, PIXEL_RATIO);
 
@@ -161,6 +165,8 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
     const maxWidth = RIM_RADIUS - HUB_RADIUS - TEXT_PADDING;
     const maxThickness = 0.6 * 2 * midRadius * Math.sin(Math.min(seg, Math.PI) / 2);
     const colors = wedgeColors(count);
+    /** Thins the lines between wedges on a dense wheel, so they leave room for the names. */
+    const lineScale = Math.min(1, DENSE_FROM / count);
     const imgR = imageRadius(count);
     const images = await Promise.all(items.map((it) => (imgR > 0 && it.image ? bitmapFor(it.image) : Promise.resolve(null))));
     const pillImage = hasResult && items[winnerIndex].image ? await bitmapFor(items[winnerIndex].image!) : null;
@@ -190,7 +196,7 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
             drawItemImage(ctx, image, count === 1 ? 0 : a0 + seg / 2, imgR, input.seed + IMAGE_RING_SEED_STEP * (i + 1), dimmed);
             continue;
         }
-        const layout = fitLabel(ctx, items[i].name, WEDGE_STEPS, maxWidth, maxThickness);
+        const layout = fitLabel(ctx, items[i].name, count > DENSE_FROM ? DENSE_STEPS : WEDGE_STEPS, maxWidth, maxThickness);
         ctx.save();
         // Canvas angles start at 3 o'clock; a single item's label sits on the radius toward 12 o'clock.
         ctx.rotate((count === 1 ? 0 : a0 + seg / 2) - Math.PI / 2);
@@ -205,10 +211,10 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
 
     if (hasResult && count > 1) {
         const a0 = winnerIndex * seg;
-        hand.traceWinner(ctx, a0, a0 + seg);
+        hand.traceWinner(ctx, a0, a0 + seg, WINNER_INSET * lineScale ** 1.5);
         ctx.globalAlpha = WINNER_OPACITY;
         ctx.strokeStyle = ACCENT;
-        ctx.lineWidth = WINNER_STROKE;
+        ctx.lineWidth = WINNER_STROKE * lineScale;
         ctx.lineJoin = "round";
         ctx.stroke();
         ctx.globalAlpha = 1;
@@ -217,7 +223,7 @@ export async function renderDisc(input: DiscRenderInput): Promise<{ blob: Blob; 
     // Ink sits above the fills and is never dimmed, like a colouring book.
     ctx.strokeStyle = INK_LINE;
     if (count > 1) {
-        ctx.lineWidth = SEPARATOR_STROKE;
+        ctx.lineWidth = SEPARATOR_STROKE * lineScale;
         ctx.lineCap = "round";
         for (let i = 0; i < count; i++) {
             hand.traceSeparator(ctx, i, i * seg);
@@ -405,7 +411,7 @@ function strokeCovering(ctx: Ctx, width: number, colors: HubColors): void {
  */
 export async function renderHub(alpha: number, state: HubState, seed: number, notchDeg = 0): Promise<Blob> {
     await loadFonts();
-    const canvas = new OffscreenCanvas(HUB_WIDTH * PIXEL_RATIO, HUB_HEIGHT * PIXEL_RATIO);
+    const canvas = new OffscreenCanvas(Math.round(HUB_WIDTH * PIXEL_RATIO), Math.round(HUB_HEIGHT * PIXEL_RATIO));
     const ctx = canvas.getContext("2d") as Ctx;
     ctx.scale(PIXEL_RATIO, PIXEL_RATIO);
     ctx.translate(HUB_WIDTH / 2, HUB_CENTER_Y);

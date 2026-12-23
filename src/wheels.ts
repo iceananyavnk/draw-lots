@@ -9,6 +9,7 @@ import {
     discCenter,
     discScale,
     hubState,
+    normalizeDeg,
     readMeta,
     spinnableItems,
     visibleItems,
@@ -18,14 +19,18 @@ import {
     type WheelItem,
 } from "./model";
 import { cryptoRandom } from "./random";
-import { isLeftHalf, renderMeta } from "./render";
-import { pickSpin } from "./spin-math";
-import { easeOutQuart, type SpinSchedule } from "./spin-schedule";
+import { renderMeta } from "./render";
+import { WHEEL_BODY, pickSpin, pushFor, wedgeAtNotch } from "./spin-math";
+import type { SpinSchedule } from "./spin-schedule";
 import { seedFrom } from "./hand";
-import { DEBUG, debug, error, log } from "./log";
+import { DEBUG, debug, error, log, warn } from "./log";
 
-const SPIN_DURATION_MS = 3500;
-const FRAME_MS = 16;
+/** How often a spun disc is read until Drawdy has saved where it stopped. */
+const REST_POLL_MS = 100;
+/** Extra time for that save: a hidden tab runs the physics only about once per second. */
+const REST_TIMEOUT_MS = 10_000;
+/** Another client's spin counts as over this long after it should have stopped, if its result never comes. */
+const REMOTE_RESULT_GRACE_MS = 3000;
 /** Time given to a freshly added image to decode and paint before the image under it is removed. */
 const SWAP_SETTLE_MS = 150;
 /** Clicks on discs that appeared or were dragged this recently never start a spin. */
@@ -45,6 +50,8 @@ type Disc = {
     locked: boolean;
     frameId?: string;
     groupId?: string;
+    /** Rotation of the element itself, on top of the rotation drawn into its image. */
+    turnedDeg: number;
     /** Position in the scene order returned by Drawdy; higher is drawn later, on top. */
     z: number;
 };
@@ -108,12 +115,19 @@ function emitSpin(event: SpinEvent): void {
     for (const fn of spinListeners) fn(event);
 }
 
-/** wheelIds whose remote spin schedule is still playing, so their result does not chime twice. */
+/** wheelIds another client is spinning, until when at the latest; the panel chimes for these by schedule. */
 const remoteSpinUntil = new Map<string, number>();
 
+const isWorking = (wheelId: string) => spinning.has(wheelId) || writing.has(wheelId);
+const isSpunElsewhere = (wheelId: string) => (remoteSpinUntil.get(wheelId) ?? 0) > Date.now();
+
+/** True while this client changes the wheel or any client spins it. */
 export function isBusy(wheelId: string): boolean {
-    return spinning.has(wheelId) || writing.has(wheelId);
+    return isWorking(wheelId) || isSpunElsewhere(wheelId);
 }
+
+/** The rotation a disc shows: the one drawn into its image plus the element's own. */
+const shownDeg = (d: Disc) => normalizeDeg(d.meta.rotationDeg + d.turnedDeg);
 
 /** True while a selection change this driver made (clear for a spin, reselect after a swap) is echoing back. */
 export function isOwnSelectionChange(): boolean {
@@ -141,7 +155,7 @@ async function queryBoard(): Promise<{ discs: Disc[]; legacyHubs: { id: string; 
     const { drawdyElements } = unwrap(
         await call({
             type: "command:scene:get-drawdy-elements",
-            req: { properties: ["meta", "x", "y", "width", "height", "locked", "frameId", "groupId"] },
+            req: { properties: ["meta", "x", "y", "width", "height", "locked", "frameId", "groupId", "rotation"] },
         })
     );
     const discs: Disc[] = [];
@@ -154,7 +168,7 @@ async function queryBoard(): Promise<{ discs: Disc[]; legacyHubs: { id: string; 
         }
         const rect = rectOf(el);
         if (!meta || !rect) continue;
-        discs.push({ id: el.id, meta, rect, locked: el.locked === true, frameId: el.frameId, groupId: el.groupId, z });
+        discs.push({ id: el.id, meta, rect, locked: el.locked === true, frameId: el.frameId, groupId: el.groupId, turnedDeg: ((el.rotation ?? 0) * 180) / Math.PI, z });
     }
     return { discs, legacyHubs };
 }
@@ -289,6 +303,7 @@ export function refreshNow(): Promise<void> {
 
 async function refresh(): Promise<void> {
     const { discs, legacyHubs } = await queryBoard();
+    let remoteSpins: { discId: string; schedule: SpinSchedule; t0: number }[] = [];
 
     // Committed hubs from builds before the preview hub.
     if (legacyHubs.length > 0) {
@@ -300,7 +315,7 @@ async function refresh(): Promise<void> {
         firstRefresh = false;
         discs.forEach((d) => seen.add(d.id));
     } else {
-        await classifyAppeared(discs);
+        remoteSpins = await classifyAppeared(discs);
     }
 
     for (const d of discs) {
@@ -311,12 +326,13 @@ async function refresh(): Promise<void> {
     }
     // The top disc of every stack gets exactly one hub, centred on it; busy wheels manage their own.
     const owners = stackOwners(discs);
-    const shown = owners.filter((d) => !isBusy(d.meta.wheelId) && !isSuppressed(d.id));
-    const keepBusy = (discId: string) => discs.some((d) => d.id === discId && isBusy(d.meta.wheelId));
+    const shown = owners.filter((d) => !isWorking(d.meta.wheelId) && !isSuppressed(d.id));
+    const keepBusy = (discId: string) => discs.some((d) => d.id === discId && isWorking(d.meta.wheelId));
     await syncHubs(
         shown.map((d) => ({ id: d.id, rect: d.rect, look: lookOf(d.meta) })),
         keepBusy
     );
+    for (const s of remoteSpins) void animateSpin(s.discId, s.schedule, s.t0);
 
     const views = owners.map((d) => ({ discId: d.id, meta: d.meta, selected: selection.has(d.id) }));
     for (const fn of boardListeners) fn(views);
@@ -328,9 +344,10 @@ type Decision = "own" | "restore" | "swap" | "new" | "copy";
  * Classifies every disc that appeared since the last refresh and logs the decision. Only a
  * disc whose wheelId is already on the board at a different spot, and never at this spot, is
  * a copy (Duplicate, Paste, an insert from the library); it becomes its own wheel. Nothing
- * here moves a disc.
+ * here moves a disc. Returns the spins other clients are starting.
  */
-async function classifyAppeared(discs: Disc[]): Promise<void> {
+async function classifyAppeared(discs: Disc[]): Promise<{ discId: string; schedule: SpinSchedule; t0: number }[]> {
+    const remoteSpins: { discId: string; schedule: SpinSchedule; t0: number }[] = [];
     const updates: { drawdyElementId: string; properties: { meta: Record<string, unknown> } }[] = [];
     for (const d of discs) {
         const reported = pendingAppeared.delete(d.id);
@@ -366,11 +383,21 @@ async function classifyAppeared(discs: Disc[]): Promise<void> {
         log("disc appeared", { id: d.id, wheelId: d.meta.wheelId, version: d.meta.version, x: d.rect.x, y: d.rect.y, decision, reason });
 
         // Another client's spin: its spinning image carries the schedule, its result lands it.
-        if (decision === "swap" && d.meta.spin) {
-            remoteSpinUntil.set(d.meta.wheelId, Date.now() + d.meta.spin.durationMs + 1000);
-            emitSpin({ type: "start", wheelId: d.meta.wheelId, schedule: d.meta.spin, elapsedMs: 0, local: false });
-        } else if (decision === "swap" && d.meta.winnerId !== null && (remoteSpinUntil.get(d.meta.wheelId) ?? 0) < Date.now()) {
-            emitSpin({ type: "land", wheelId: d.meta.wheelId, local: false });
+        // The image under the spinning one may already be gone, which makes the spinning one "new".
+        if ((decision === "swap" || decision === "new") && d.meta.spin) {
+            const schedule = d.meta.spin;
+            const spinMs = schedule.durationMs + REMOTE_RESULT_GRACE_MS;
+            remoteSpinUntil.set(d.meta.wheelId, Date.now() + spinMs);
+            // If the result never comes, edits waiting for the spin are written on this refresh.
+            setTimeout(scheduleRefresh, spinMs + REFRESH_DELAY_MS);
+            // The push follows the image by SWAP_SETTLE_MS, and this refresh by REFRESH_DELAY_MS less.
+            const startsInMs = SWAP_SETTLE_MS - REFRESH_DELAY_MS;
+            remoteSpins.push({ discId: d.id, schedule, t0: performance.now() + startsInMs });
+            emitSpin({ type: "start", wheelId: d.meta.wheelId, schedule, elapsedMs: -startsInMs, local: false });
+        } else if (!d.meta.spin && decision !== "own" && decision !== "copy") {
+            const chimed = isSpunElsewhere(d.meta.wheelId);
+            remoteSpinUntil.delete(d.meta.wheelId);
+            if (decision === "swap" && d.meta.winnerId !== null && !chimed) emitSpin({ type: "land", wheelId: d.meta.wheelId, local: false });
         }
 
         if (decision === "copy") {
@@ -384,6 +411,7 @@ async function classifyAppeared(discs: Disc[]): Promise<void> {
     if (updates.length > 0) {
         await call({ type: "command:scene:update-drawdy-elements", req: { updates } });
     }
+    return remoteSpins;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,19 +484,11 @@ async function addReplacement(like: Disc, meta: DiscMeta): Promise<Disc> {
     metaOfDisc.set(id, meta);
     await rekeyHub(like.id, id, rect, lookOf(meta));
     // A freshly added element is drawn on top of everything.
-    return { id, meta, rect, locked: like.locked, frameId: like.frameId, z: Number.MAX_SAFE_INTEGER };
+    return { id, meta, rect, locked: like.locked, frameId: like.frameId, turnedDeg: 0, z: Number.MAX_SAFE_INTEGER };
 }
 
 // ---------------------------------------------------------------------------
 // Spinning
-
-
-function flipsDiffer(count: number, fromDeg: number, toDeg: number): boolean {
-    for (let i = 0; i < count; i++) {
-        if (isLeftHalf(i, count, fromDeg) !== isLeftHalf(i, count, toDeg)) return true;
-    }
-    return false;
-}
 
 export type SpinTrigger = { hubElementId: string; cursor: { x: number; y: number } };
 
@@ -496,7 +516,7 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
     }
     const wheelId = disc.meta.wheelId;
     if (isBusy(wheelId)) {
-        log("spin ignored: wheel busy", { wheelId, spinning: spinning.has(wheelId), writing: writing.has(wheelId) });
+        log("spin ignored: wheel busy", { wheelId, spinning: spinning.has(wheelId), writing: writing.has(wheelId), elsewhere: isSpunElsewhere(wheelId) });
         return;
     }
     const c = discCenter(disc.rect);
@@ -516,13 +536,12 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
         return;
     }
     if (disc.groupId) {
-        log("spin ignored: grouped wheels cannot be previewed", { groupId: disc.groupId });
+        log("spin ignored: grouped wheels cannot be pushed", { groupId: disc.groupId });
         notify("Ungroup the wheel to spin it.");
         return;
     }
 
     spinning.add(wheelId);
-    let previewing = false;
     let started = false;
     let landed = false;
     try {
@@ -531,93 +550,101 @@ export async function spinFromClick(trigger: SpinTrigger): Promise<void> {
         await call({ type: "command:scene:clear-selection" });
 
         const count = spinnable.length;
-        const startDeg = disc.meta.rotationDeg;
+        const startDeg = shownDeg(disc);
         const target = pickSpin(count, startDeg, cryptoRandom);
-        const winner = spinnable[target.winnerIndex];
+        const push = pushFor(target.deltaDeg);
+        const schedule: SpinSchedule = { durationMs: push.durationMs, startDeg, deltaDeg: target.deltaDeg, count, decay: push.decay };
         log("spin target", {
             winnerIndex: target.winnerIndex,
-            winner: winner.name,
+            winner: spinnable[target.winnerIndex].name,
             offset: Number(target.offset.toFixed(4)),
             turns: target.turns,
             startDeg: Number(startDeg.toFixed(2)),
             finalDeg: Number(target.finalDeg.toFixed(2)),
             deltaDeg: Number(target.deltaDeg.toFixed(2)),
         });
-        const stack = stackOf(disc, discs);
-        const schedule: SpinSchedule = { durationMs: SPIN_DURATION_MS, startDeg, deltaDeg: target.deltaDeg, count };
 
         // The image that turns shows only the spinnable items (the previous winner leaves here when
         // picked names are removed), has its labels flipped for the final rotation, and is never a
-        // result image (those are taller than the wheel). When the disc already is that, it turns as is.
-        const needsSpinImage =
-            disc.meta.winnerId !== null ||
-            visibleItems(disc.meta).length !== count ||
-            flipsDiffer(count, disc.meta.labelDeg ?? startDeg, target.finalDeg);
-        let turning = disc;
-        let leftovers: Disc[] = stack;
-        if (needsSpinImage) {
-            // It carries the schedule, so other clients can play the spin's sound.
-            turning = await addReplacement(disc, {
-                ...disc.meta,
-                winnerId: null,
-                labelDeg: target.finalDeg,
-                spin: schedule,
-                version: disc.meta.version + 1,
-            });
-            leftovers = [disc, ...stack];
+        // result image (those are taller than the wheel). It carries the schedule, so other clients
+        // know the wheel is spinning and can play its sound and move its notch.
+        const turning = await addReplacement(disc, {
+            ...disc.meta,
+            rotationDeg: startDeg,
+            winnerId: null,
+            labelDeg: target.finalDeg,
+            spin: schedule,
+            version: disc.meta.version + 1,
+        });
+        // A board that does not have the element yet when the push arrives ignores the push.
+        await sleep(SWAP_SETTLE_MS);
+        await removeElements([disc, ...stackOf(disc, discs)]);
+
+        // One push; from here on Drawdy turns the disc on every board and saves where it stops.
+        // Not applied when the disc is gone or grouped, the board is view-only, or physics is off.
+        const pushed = await call({
+            type: "command:scene:apply-force",
+            req: { drawdyElementId: turning.id, force: { x: 0, y: 0 }, torque: push.torque, body: WHEEL_BODY },
+        });
+        const applied = pushed.res.value?.applied === true;
+        let stopped = turning;
+        let finalDeg = target.finalDeg;
+        if (applied) {
+            started = true;
+            emitSpin({ type: "start", wheelId, schedule, elapsedMs: 0, local: true });
+            void animateSpin(turning.id, schedule, performance.now());
+            const rest = await waitForRest(turning, push.durationMs);
+            if (!rest) {
+                log("spin cancelled: disc left the board", { discId: turning.id });
+                return;
+            }
+            stopped = rest.disc;
+            if (rest.turned) finalDeg = shownDeg(stopped);
+        } else {
+            warn("Drawdy did not apply the spin; showing the result without turning the wheel", { discId: turning.id });
         }
 
-        const { began } = unwrap(await call({ type: "command:scene:begin-preview", req: { drawdyElementIds: [turning.id] } }));
-        if (!began.includes(turning.id)) {
-            log("spin aborted: begin-preview rejected the disc", { began });
-            if (began.length > 0) await call({ type: "command:scene:end-preview", req: {} });
-            return;
-        }
-        previewing = true;
-
-        // The image under the turning one (and its pill) goes once the turning image has painted.
-        const clearOld = sleep(SWAP_SETTLE_MS).then(() => removeElements(leftovers));
-
-        const t0 = performance.now();
-        started = true;
-        emitSpin({ type: "start", wheelId, schedule, elapsedMs: 0, local: true });
-        void animateSpin(turning.id, schedule, t0);
-        for (;;) {
-            const frameStart = performance.now();
-            const t = Math.min(1, (frameStart - t0) / SPIN_DURATION_MS);
-            const rotation = (target.deltaDeg * easeOutQuart(t) * Math.PI) / 180;
-            await call({
-                type: "command:scene:preview-transforms",
-                req: { previews: [{ drawdyElementId: turning.id, transform: { x: 0, y: 0, scale: 1, rotation } }] },
-            });
-            if (t >= 1) break;
-            await sleep(Math.max(0, FRAME_MS - (performance.now() - frameStart)));
-        }
+        // The wedge under the notch wins, wherever the disc really stopped: someone may have turned it by hand.
+        const winner = spinnable[wedgeAtNotch(count, finalDeg)];
         landed = true;
-        await clearOld;
-
-        const result = await addReplacement(turning, {
-            ...turning.meta,
-            rotationDeg: target.finalDeg,
+        const result = await addReplacement(stopped, {
+            ...stopped.meta,
+            rotationDeg: finalDeg,
             labelDeg: undefined,
             spin: undefined,
             winnerId: winner.id,
-            picked: turning.meta.removePicked ? [...turning.meta.picked, winner.id] : turning.meta.picked,
-            version: turning.meta.version + 1,
+            picked: stopped.meta.removePicked ? [...stopped.meta.picked, winner.id] : stopped.meta.picked,
+            version: stopped.meta.version + 1,
         });
         await sleep(SWAP_SETTLE_MS);
-        previewing = false;
-        await call({ type: "command:scene:end-preview", req: {} });
-        // One removal: the turning image plus any disc of this wheel an undo restored at this spot during the spin.
+        // One removal: the turned image plus any disc of this wheel an undo restored at this spot during the spin.
         const { discs: now } = await queryBoard();
         const restored = stackOf(result, now).filter((d) => d.id !== turning.id);
         if (restored.length > 0) log("removing discs restored during the spin", { ids: restored.map((d) => d.id) });
-        await removeElements([turning, ...restored]);
+        await removeElements([stopped, ...restored]);
     } finally {
         if (started && !landed) emitSpin({ type: "cancel", wheelId });
-        if (previewing) await call({ type: "command:scene:end-preview", req: {} });
         spinning.delete(wheelId);
         scheduleRefresh();
+    }
+}
+
+/**
+ * Waits until Drawdy has saved where a pushed disc stopped, which it does once, after the disc
+ * comes to rest. A user may still be turning it by hand, so its rotation has to be the same on
+ * two reads. `turned` is false when nothing was saved in time; null when the disc is gone.
+ */
+async function waitForRest(turning: Disc, durationMs: number): Promise<{ disc: Disc; turned: boolean } | null> {
+    const deadline = performance.now() + durationMs + REST_TIMEOUT_MS;
+    let previous = turning.turnedDeg;
+    await sleep(durationMs);
+    for (;;) {
+        const disc = (await queryBoard()).discs.find((d) => d.id === turning.id);
+        if (!disc) return null;
+        const turned = disc.turnedDeg !== turning.turnedDeg;
+        if ((turned && disc.turnedDeg === previous) || performance.now() > deadline) return { disc, turned };
+        previous = disc.turnedDeg;
+        await sleep(REST_POLL_MS);
     }
 }
 
@@ -827,7 +854,9 @@ export async function writeWheel(wheelId: string, change: (meta: DiscMeta) => Di
 
         const wasSelected = selection.has(disc.id);
         quietSelection();
-        const replacement = await addReplacement(disc, next);
+        // A disc left turned (by hand, or by a spin whose client went away) is redrawn as it stands.
+        const standing = disc.meta.winnerId === null && disc.turnedDeg !== 0 ? { rotationDeg: shownDeg(disc), labelDeg: undefined } : {};
+        const replacement = await addReplacement(disc, { ...next, ...standing, spin: undefined });
         await sleep(SWAP_SETTLE_MS);
         quietSelection();
         await removeElements([disc, ...stackOf(disc, discs)]);

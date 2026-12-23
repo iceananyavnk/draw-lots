@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Everyone on the board now sees the wheel spin, not just the person who clicked.
+- Wheels stay sharp when you enlarge them or zoom in. An existing wheel gets sharper the next time you spin or edit it.
+- A wheel now holds up to 50 items.
+
 ## 0.1.5
 
 - Reset wheel clears the last result, even with Remove picked names off.

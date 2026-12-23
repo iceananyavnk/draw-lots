@@ -132,7 +132,7 @@ li.picked .nm { color: var(--dd-text-tertiary, rgba(0,0,0,.5)); }
     <div id="editor">
         <input class="input" id="nameInput" type="text" placeholder="Add a name or option" maxlength="60" autocomplete="off" aria-label="Add a name or option" />
     </div>
-    <p class="hint" id="limitHint" hidden>Up to 20 items</p>
+    <p class="hint" id="limitHint" hidden></p>
     <div class="picks" id="picks" hidden>
         <button class="switch" id="removePicked" role="switch" aria-checked="true"><span class="track"><span class="thumb"></span></span>Remove picked names</button>
     </div>
@@ -211,6 +211,7 @@ li.picked .nm { color: var(--dd-text-tertiary, rgba(0,0,0,.5)); }
         var full = items.length >= state.max;
         input.disabled = full;
         $("limitHint").hidden = !full;
+        $("limitHint").textContent = "Up to " + state.max + " items";
 
         $("picks").hidden = !edit;
         $("removePicked").setAttribute("aria-checked", String(!!state.removePicked));
@@ -572,13 +573,14 @@ li.picked .nm { color: var(--dd-text-tertiary, rgba(0,0,0,.5)); }
     }
 
     // Same maths as the driver's tickTimes: a wedge boundary passes the notch whenever the
-    // rotation crosses a multiple of the wedge angle; ease-out quart is inverted per boundary.
+    // rotation crosses a multiple of the wedge angle; the exponential slow-down is inverted per boundary.
     function tickTimes(s) {
         var out = [], wedge = 360 / s.count, end = s.startDeg + s.deltaDeg, last = -Infinity;
         if (s.count < 2 || s.deltaDeg <= 0) return out;
-        for (var m = Math.floor(s.startDeg / wedge) + 1; m * wedge <= end; m++) {
+        for (var m = Math.floor(s.startDeg / wedge) + 1; m * wedge < end; m++) {
             var u = (m * wedge - s.startDeg) / s.deltaDeg;
-            var t = (1 - Math.pow(1 - u, 0.25)) * s.durationMs;
+            var t = -Math.log(1 - u) / s.decay * 1000;
+            if (t > s.durationMs) break;
             if (t - last >= 45) { out.push(t); last = t; }
         }
         return out;
